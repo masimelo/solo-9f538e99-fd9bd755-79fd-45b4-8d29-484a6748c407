@@ -32,6 +32,11 @@ from dnslib import A, CLASS, QTYPE, RCODE, RR, TXT, DNSHeader, DNSRecord
 
 from . import common
 
+# Set before an upstream fetch begins; when cleared, a fetch that is still
+# running is abandoned and its answer discarded (used by the DoT front end to
+# drop the in-flight replies of a device that has just been decommissioned).
+ACTIVE_SCOPE: threading.local = threading.local()
+
 
 def _same_name(a, b) -> bool:
     return str(a).rstrip(".").lower() == str(b).rstrip(".").lower()
@@ -44,6 +49,10 @@ def upstream_query() -> DNSRecord | None:
     late answer to an earlier, already timed-out query can never be read back
     (the socket is closed) and can never be mistaken for the answer to a later
     query (ID + question must match).
+
+    If the scope is cancelled while waiting (its client was decommissioned),
+    the fetch is abandoned and None is returned; the caller must then drop the
+    whole query instead of falling back to the cache.
     """
     query = DNSRecord.question(common.FQDN, "A")
     query.header.id = random.randint(0, 0xFFFF)
@@ -52,14 +61,18 @@ def upstream_query() -> DNSRecord | None:
         sock.sendto(query.pack(), (common.AUTH_HOST, common.AUTH_PORT))
         deadline = time.monotonic() + common.UPSTREAM_TIMEOUT
         while True:
+            if _cancelled():
+                return None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            sock.settimeout(remaining)
+            sock.settimeout(min(remaining, 0.1))
             try:
                 data, _addr = sock.recvfrom(4096)
             except socket.timeout:
-                return None
+                continue
+            if _cancelled():
+                return None  # late answer to a decommissioned client: discard
             try:
                 resp = DNSRecord.parse(data)
             except Exception:
@@ -73,6 +86,15 @@ def upstream_query() -> DNSRecord | None:
         return None
     finally:
         sock.close()
+
+
+class _Cancelled(Exception):
+    """The in-flight query belongs to a client that is no longer authorised."""
+
+
+def _cancelled() -> bool:
+    scope = getattr(ACTIVE_SCOPE, "cancel", None)
+    return bool(scope is not None and scope[0].is_set())
 
 
 def _a_rr(ip: str, ttl: int) -> RR:
@@ -117,6 +139,10 @@ def resolve_a(query: DNSRecord) -> tuple[DNSRecord, str, str]:
 
     # 2) expired: ask the authoritative endpoint
     resp = upstream_query()
+    if _cancelled():
+        # Revoked while the fetch was outstanding: discard the answer and do
+        # not touch the cache (it belongs to the decommissioned device).
+        raise _Cancelled()
     now2 = time.time()
 
     if resp is not None and resp.header.rcode == RCODE.NOERROR:
@@ -174,7 +200,12 @@ def handle_packet(data: bytes, addr, sock: socket.socket) -> None:
             rep = _reply(query, RCODE.REFUSED, [], "none", "out-of-scope")
             source, detail = "none", "out-of-scope"
         elif query.q.qtype == QTYPE.A:
-            rep, source, detail = resolve_a(query)
+            try:
+                rep, source, detail = resolve_a(query)
+            except _Cancelled:
+                common.log_query(qname, qtype, "none", "DISCARDED", "-",
+                                 "client decommissioned mid-query; reply dropped")
+                return
         else:
             rep = _reply(query, RCODE.NOERROR, [], "none", "nodata")
             source, detail = "none", "nodata"
@@ -190,6 +221,11 @@ def handle_packet(data: bytes, addr, sock: socket.socket) -> None:
 
 def main() -> None:
     common.init_db()
+    # The DoT front end lives in the same process as the UDP resolver: one
+    # resolver service serves both entries from the same cache and state.
+    from . import dot_server
+    threading.Thread(target=dot_server.run, daemon=True).start()
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("0.0.0.0", common.RESOLVER_PORT))

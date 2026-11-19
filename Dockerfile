@@ -10,5 +10,6 @@ COPY app ./app
 ENV PYTHONUNBUFFERED=1 \
     DB_PATH=/data/app.db
 
-# Default command starts the resolver; compose overrides per service.
+# Default command starts the resolver (UDP + mutual-TLS DoT); compose
+# overrides the command per service.
 CMD ["python", "-m", "app.resolver"]

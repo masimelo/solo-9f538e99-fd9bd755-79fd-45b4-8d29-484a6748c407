@@ -1,9 +1,10 @@
 name: dns-duty
 
-# Three roles share one image and one SQLite state plane on the `dnsdata`
-# volume:
+# Three roles share one image and one SQLite state plane (plus the local CA and
+# device certificates) on the `dnsdata` volume:
 #   auth     -- local authoritative endpoint for the fixed domain (UDP 5354)
-#   resolver -- caching/serve-stale UDP resolver (UDP 5353, published)
+#   resolver -- caching/serve-stale resolver: UDP 5353 (published) and
+#               mutual-TLS DoT 8853 (published) in the same process
 #   web      -- FastAPI operations console (HTTP 8000, published)
 
 services:
@@ -30,8 +31,12 @@ services:
       FRESH_TTL: "5"        # successful answers are fresh for 5s
       STALE_WINDOW: "20"    # stale A usable at most 20s past expiry
       UPSTREAM_TIMEOUT: "2" # seconds waiting for the authoritative endpoint
+      PKI_DIR: /data/pki    # local CA + server/device certificates
+      DOT_PORT: "8853"
+      DOT_HOST: 0.0.0.0
     ports:
       - "5353:5353/udp"
+      - "8853:8853/tcp"     # DoT, mutual TLS
     volumes:
       - dnsdata:/data
     depends_on:
@@ -47,6 +52,9 @@ services:
       WEB_PORT: "8000"
       RESOLVER_HOST: resolver
       RESOLVER_PORT: "5353"
+      PKI_DIR: /data/pki
+      DOT_PORT: "8853"
+      DOT_CLIENT_HOST: resolver
     ports:
       - "8000:8000"
     volumes:

@@ -11,18 +11,28 @@ the key interleavings:
   D. a late (delayed) old answer cannot resurrect anything
   E. resolver restart does not extend the old A's validity
   F. web console smoke test (page, mode switch, query, state)
+  G. device DoT (mutual TLS): certs from the local CA, multi-query connection,
+     a device without a certificate is rejected
+  H. decommission: the resolver closes the device's live DoT connections and
+     refuses new ones; drill-2 and the UDP entry keep working
+  I. a failed revocation write leaves the device authorised and its connection
+     up; a revoked certificate stays refused after a resolver restart
+  J. a query still awaiting its upstream reply when the device is revoked
+     never receives that reply (and the cache is untouched)
 
-Exits non-zero if any check fails.  Runtime: ~95s.
+Exits non-zero if any check fails.  Runtime: ~2 minutes.
 """
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,8 +42,10 @@ from dnslib import QTYPE, DNSRecord  # noqa: E402
 
 DOMAIN = "service.example"
 AUTH_PORT, RES_PORT, WEB_PORT = 15354, 15353, 18000
+DOT_PORT = 18853
 TMP = tempfile.mkdtemp(prefix="dns-selftest-")
 DB = os.path.join(TMP, "app.db")
+PKI = os.path.join(TMP, "pki")
 
 env = dict(os.environ)
 env.update(
@@ -44,6 +56,10 @@ env.update(
     RESOLVER_HOST="127.0.0.1",
     RESOLVER_PORT=str(RES_PORT),
     WEB_PORT=str(WEB_PORT),
+    PKI_DIR=PKI,
+    DOT_PORT=str(DOT_PORT),
+    DOT_HOST="127.0.0.1",
+    DOT_CLIENT_HOST="127.0.0.1",
     FRESH_TTL="5",
     STALE_WINDOW="20",
     UPSTREAM_TIMEOUT="2",
@@ -52,6 +68,10 @@ env.update(
     PYTHONPATH=ROOT,
     PYTHONUNBUFFERED="1",
 )
+# Let the self-test's own helpers (dotclient, common) read the same paths.
+os.environ.update(env)
+
+from app import common, dotclient, pki  # noqa: E402
 
 procs: dict[str, subprocess.Popen] = {}
 FAILS: list[str] = []
@@ -165,6 +185,54 @@ def wait_web_ready(timeout: float = 25) -> bool:
         except Exception:
             time.sleep(0.3)
     return False
+
+
+def wait_dot_ready(timeout: float = 25) -> bool:
+    import socket
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            socket.create_connection(("127.0.0.1", DOT_PORT), 0.5).close()
+            return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def dot_query(device: str, timeout: float = 5.0) -> DNSRecord:
+    return dotclient.query(device, DOMAIN, "A", "127.0.0.1", DOT_PORT, timeout)
+
+
+def post_json(path: str, body: dict, timeout: float = 15) -> tuple[int, dict]:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{WEB_PORT}{path}",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+
+
+def control_ip() -> str:
+    conn = sqlite3.connect(DB, timeout=15)
+    ip = conn.execute("SELECT ip FROM control WHERE id = 1").fetchone()[0]
+    conn.close()
+    return ip
+
+
+def device_status(name: str) -> str | None:
+    row = common.get_device(name)
+    return row["status"] if row else None
+
+
+def dot_log_actions() -> list[tuple]:
+    conn = sqlite3.connect(DB, timeout=15)
+    rows = conn.execute(
+        "SELECT device, action, detail FROM dot_log ORDER BY id").fetchall()
+    conn.close()
+    return rows
 
 
 # --------------------------------------------------------------------------
@@ -331,6 +399,166 @@ def main() -> int:
             check("F5 非法模式被拒绝", False)
         except urllib.error.HTTPError as e:
             check("F5 非法模式被拒绝", e.code == 400)
+
+        # -- G. device DoT: local CA, mTLS, multi-query connection -----------
+        print("G. 设备 DoT（双向 TLS，本地 CA 签发）", flush=True)
+        check("G1 两台演练设备各有一张 CA 签发的证书",
+              all(os.path.exists(os.path.join(PKI, f"{d}.crt"))
+                  and os.path.exists(os.path.join(PKI, f"{d}.key"))
+                  for d in common.DEVICES)
+              and all(device_status(d) == "active" for d in common.DEVICES),
+              f"pki={sorted(os.listdir(PKI))}")
+        certs = {}
+        for d in common.DEVICES:
+            crt = pki._load(os.path.join(PKI, f"{d}.crt"))
+            ca = pki._load(os.path.join(PKI, "ca.crt"))
+            certs[d] = pki.fingerprint(crt)
+            check(f"G2 {d} 证书由本地 CA 签发",
+                  crt.issuer == ca.subject, f"issuer={crt.issuer.rfc4514_string()}")
+        check("G3 两台设备证书不同",
+              certs[common.DEVICES[0]] != certs[common.DEVICES[1]])
+
+        set_mode("a", "192.0.2.10")
+        clear_cache()
+        want = control_ip()
+        sock = dotclient.connect("drill-1", "127.0.0.1", DOT_PORT, timeout=8)
+        try:
+            q = DNSRecord.question(DOMAIN, "A")
+            r1 = dotclient.send_one(sock, q, timeout=8)
+            r2 = dotclient.send_one(sock, q, timeout=8)
+            check("G4 同一 DoT 连接连续两次真实 A 查询",
+                  r1.header.rcode == 0 and r2.header.rcode == 0
+                  and any(str(rr.rdata) == want for rr in r1.rr)
+                  and any(str(rr.rdata) == want for rr in r2.rr),
+                  f"rcode={r1.header.rcode}/{r2.header.rcode} want={want}")
+        finally:
+            sock.close()
+
+        # No client certificate at all -> refused during the handshake.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(pki.ca_cert_path())
+        try:
+            import socket as _socket
+            bad = ctx.wrap_socket(
+                _socket.create_connection(("127.0.0.1", DOT_PORT), 5),
+                server_hostname=None)
+            bad.close()
+            check("G5 无客户端证书被拒绝", False, "handshake succeeded")
+        except Exception as exc:  # noqa: BLE001
+            check("G5 无客户端证书被拒绝", True, type(exc).__name__)
+
+        # -- H. decommission closes live connections, refuses new ones -------
+        print("H. 停用设备：关闭已有连接并拒绝新连接", flush=True)
+        live = dotclient.connect("drill-1", "127.0.0.1", DOT_PORT, timeout=8)
+        check("H1 停用前 drill-1 可查询",
+              dotclient.send_one(live, DNSRecord.question(DOMAIN, "A"),
+                                 timeout=8).header.rcode == 0)
+        status, res = post_json("/api/revoke", {"device": "drill-1"})
+        check("H2 网页停用成功且解析器确认已关闭连接",
+              status == 200 and res.get("ok") and res.get("closed", 0) >= 1,
+              f"status={status} res={res}")
+        try:
+            dotclient.send_one(live, DNSRecord.question(DOMAIN, "A"), timeout=4)
+            closed = False
+        except Exception:  # noqa: BLE001
+            closed = True
+        finally:
+            try:
+                live.close()
+            except OSError:
+                pass
+        check("H3 已有连接已被解析器关闭", closed)
+        try:
+            dotclient.query("drill-1", DOMAIN, "A", "127.0.0.1", DOT_PORT,
+                            timeout=4)
+            refused = False
+        except Exception:  # noqa: BLE001
+            refused = True
+        check("H4 该证书的新连接被拒绝", refused)
+        check("H5 停用状态已持久化", device_status("drill-1") == "revoked")
+        r = dot_query("drill-2")
+        check("H6 另一台设备仍可查询",
+              r.header.rcode == 0 and any(str(rr.rdata) == want for rr in r.rr))
+        rc, ans, src = dns_query()
+        check("H7 原 UDP 入口照常服务",
+              rc == 0 and ans and ans[0][1] == want, f"ans={ans}")
+
+        # -- I. failed revocation write / survived restart -------------------
+        print("I. 停用写入失败则原授权不变；重启后仍拒绝", flush=True)
+        # Make the web's revocation write fail by holding an exclusive lock on
+        # the database for longer than the web's busy timeout.
+        stop("web")
+        env["DB_BUSY_TIMEOUT_MS"] = "300"
+        start("web", "app.web")
+        assert wait_web_ready(), "web did not come back"
+        hog = sqlite3.connect(DB, timeout=15)
+        hog.execute("BEGIN EXCLUSIVE")
+        try:
+            status, res = post_json("/api/revoke", {"device": "drill-2"})
+        finally:
+            hog.rollback()
+            hog.close()
+        check("I1 停用写入失败被如实报告",
+              status >= 400 and not res.get("ok"), f"status={status} res={res}")
+        check("I2 写入失败后设备仍为有效", device_status("drill-2") == "active")
+        r = dot_query("drill-2")
+        check("I3 写入失败后已有授权照常可用",
+              r.header.rcode == 0 and any(str(rr.rdata) == want for rr in r.rr))
+        env.pop("DB_BUSY_TIMEOUT_MS", None)
+        stop("web")
+        start("web", "app.web")
+        assert wait_web_ready(), "web did not come back"
+        # A revoked certificate must stay revoked across a resolver restart.
+        stop("resolver")
+        start("resolver", "app.resolver")
+        assert wait_resolver_ready() and wait_dot_ready(), "resolver did not come back"
+        try:
+            dotclient.query("drill-1", DOMAIN, "A", "127.0.0.1", DOT_PORT,
+                            timeout=4)
+            still_refused = False
+        except Exception:  # noqa: BLE001
+            still_refused = True
+        check("I4 重启后已停用证书仍被拒绝", still_refused)
+        r = dot_query("drill-2")
+        check("I5 重启后另一台设备仍可查询", r.header.rcode == 0)
+
+        # -- J. in-flight reply is discarded on decommission ------------------
+        print("J. 停用丢弃未回包的答复", flush=True)
+        post_json("/api/mode",
+                  {"mode": "delay", "delay_seconds": 3.0, "ip": "192.0.2.99"})
+        clear_cache()
+        conn = sqlite3.connect(DB, timeout=15)
+        inflight = dotclient.connect("drill-2", "127.0.0.1", DOT_PORT, timeout=8)
+        try:
+            data = DNSRecord.question(DOMAIN, "A").pack()
+            inflight.sendall(len(data).to_bytes(2, "big") + data)
+            time.sleep(0.6)  # resolver is now waiting on the delayed upstream
+            status, res = post_json("/api/revoke", {"device": "drill-2"})
+            check("J1 查询在途时停用成功", status == 200 and res.get("ok"),
+                  f"status={status} res={res}")
+            inflight.settimeout(8)
+            got = b""
+            try:
+                got = inflight.recv(2)
+            except Exception:  # noqa: BLE001
+                pass
+            check("J2 在途查询的答复被丢弃（连接关闭、未回包）", got == b"",
+                  f"received={got!r}")
+        finally:
+            try:
+                inflight.close()
+            except OSError:
+                pass
+        time.sleep(3)  # the delayed upstream answer has arrived by now
+        cache = get_cache()
+        check("J3 被丢弃的答复未写入缓存",
+              cache is None or cache["a_record"] != "192.0.2.99", f"cache={cache}")
+        discarded = [r for r in dot_log_actions()
+                     if r[0] == "drill-2" and r[1] == "discarded"]
+        check("J4 解析器记录了丢弃原因", len(discarded) >= 1, f"{discarded}")
+        conn.close()
     finally:
         for name in list(procs):
             stop(name)

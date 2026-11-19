@@ -11,6 +11,18 @@ SQLite database in WAL mode:
   query_log -- every client query the resolver answered, with its source.
   auth_log  -- every query the authoritative endpoint saw, with the action it
                took (answered / nxdomain / dropped / delayed).
+  devices   -- the two drill devices' certificates and their authorisation
+               state (active / revoked).  The resolver looks a client up by the
+               SHA-256 fingerprint of the certificate it presented, so a
+               revoked device stays revoked across restarts.
+  revoke_events -- hand-off between the console and the resolver: the console
+               commits a revocation together with an event row, the resolver
+               closes the device's live DoT connections and only then writes
+               acked_at.  The console reports success only after that ack, so
+               "revocation succeeded" always means "the resolver has already
+               dropped the old connections and refuses new ones".
+  dot_log   -- every mTLS DoT connection event (accepted / rejected / reply /
+               discarded / revoked), shown on the console.
 """
 from __future__ import annotations
 
@@ -38,6 +50,30 @@ WEB_PORT = int(os.environ.get("WEB_PORT", "8000"))
 
 DEFAULT_IP = os.environ.get("DEFAULT_IP", "192.0.2.10")
 DEFAULT_DELAY = float(os.environ.get("DEFAULT_DELAY", "3.0"))
+
+# ---------------------------------------------------------------------------
+# DoT (DNS over TLS, mutual TLS) and the device PKI.
+# ---------------------------------------------------------------------------
+PKI_DIR = os.environ.get("PKI_DIR", "/data/pki")
+DOT_PORT = int(os.environ.get("DOT_PORT", "8853"))
+DOT_HOST = os.environ.get("DOT_HOST", "0.0.0.0")
+# Address the console dials for DoT (default: loopback when DOT_HOST is a
+# wildcard, otherwise the configured host).
+DOT_CLIENT_HOST = os.environ.get(
+    "DOT_CLIENT_HOST",
+    "127.0.0.1" if DOT_HOST in ("0.0.0.0", "::") else DOT_HOST,
+)
+# How long the console waits for the resolver to acknowledge a revocation (it
+# must have closed the device's live connections by then).
+REVOKE_ACK_TIMEOUT = float(os.environ.get("REVOKE_ACK_TIMEOUT", "3.0"))
+# DoT idle timeout: a connection with no query for this long is closed.
+DOT_IDLE_TIMEOUT = float(os.environ.get("DOT_IDLE_TIMEOUT", "30"))
+# SQLite busy timeout; tests shorten this to exercise write failures quickly.
+DB_BUSY_TIMEOUT_MS = int(os.environ.get("DB_BUSY_TIMEOUT_MS", "15000"))
+
+# The two drill devices.  Stable logical names; their certificates are issued
+# by the local CA (see app/pki.py) and live on the shared data volume.
+DEVICES = ("drill-1", "drill-2")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS control (
@@ -67,16 +103,41 @@ CREATE TABLE IF NOT EXISTS auth_log (
   ts REAL NOT NULL,
   qname TEXT, qtype TEXT, mode TEXT, action TEXT, detail TEXT
 );
+CREATE TABLE IF NOT EXISTS devices (
+  name TEXT PRIMARY KEY,           -- drill-1 | drill-2
+  serial TEXT NOT NULL,
+  fingerprint TEXT NOT NULL UNIQUE, -- SHA-256 of the DER certificate (hex)
+  status TEXT NOT NULL DEFAULT 'active',  -- active | revoked
+  issued_at REAL NOT NULL,
+  revoked_at REAL,                 -- set once revoke has been acked by resolver
+  revoke_requested_at REAL,
+  revoke_error TEXT
+);
+CREATE TABLE IF NOT EXISTS revoke_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  requested_at REAL NOT NULL,
+  acked_at REAL
+);
+CREATE TABLE IF NOT EXISTS dot_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL,
+  device TEXT, peer TEXT, action TEXT, detail TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 """
 
-_LOG_TABLES = ("query_log", "auth_log")
+_LOG_TABLES = ("query_log", "auth_log", "dot_log")
 
 
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA busy_timeout=%d" % DB_BUSY_TIMEOUT_MS)
     return conn
 
 
@@ -193,3 +254,129 @@ def recent(table: str, limit: int = 15) -> list[dict]:
             f"SELECT * FROM {table} ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def log_dot(device, peer, action, detail="") -> None:
+    _log("dot_log", ("ts", "device", "peer", "action", "detail"),
+         (time.time(), device, peer, action, detail))
+
+
+# --------------------------------------------------------------------------
+# devices table (web console writes, resolver reads)
+# --------------------------------------------------------------------------
+def get_devices() -> list[dict]:
+    with _connect() as c:
+        rows = c.execute("SELECT * FROM devices ORDER BY name").fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_device(name: str) -> dict | None:
+    with _connect() as c:
+        row = c.execute("SELECT * FROM devices WHERE name = ?", (name,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_device_by_fingerprint(fingerprint: str) -> dict | None:
+    with _connect() as c:
+        row = c.execute(
+            "SELECT * FROM devices WHERE fingerprint = ?", (fingerprint.lower(),)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def upsert_device(name: str, serial: str, fingerprint: str) -> None:
+    """Register a freshly issued certificate (explicit re-issue: reactivates)."""
+    with _connect() as c:
+        c.execute(
+            "INSERT INTO devices(name, serial, fingerprint, status, issued_at)"
+            " VALUES (?, ?, ?, 'active', ?)"
+            " ON CONFLICT(name) DO UPDATE SET"
+            "   serial = excluded.serial, fingerprint = excluded.fingerprint,"
+            "   status = 'active', issued_at = excluded.issued_at,"
+            "   revoked_at = NULL, revoke_requested_at = NULL, revoke_error = NULL",
+            (name, serial, fingerprint.lower(), time.time()),
+        )
+
+
+def register_device(name: str, serial: str, fingerprint: str) -> None:
+    """Record a certificate found on disk without changing its authorisation.
+
+    Used at startup: a certificate that is already revoked must never be
+    silently reactivated just because its file is present."""
+    with _connect() as c:
+        c.execute(
+            "INSERT INTO devices(name, serial, fingerprint, status, issued_at)"
+            " VALUES (?, ?, ?, 'active', ?)"
+            " ON CONFLICT(name) DO UPDATE SET"
+            "   serial = excluded.serial, fingerprint = excluded.fingerprint",
+            (name, serial, fingerprint.lower(), time.time()),
+        )
+
+
+def revoke_device(name: str, now: float) -> int:
+    """Durably mark a device revoked and queue a revoke event for the resolver."""
+    with _connect() as c:
+        cur = c.execute("UPDATE devices SET status = 'revoked' WHERE name = ?", (name,))
+        if cur.rowcount != 1:
+            raise KeyError(name)
+        ev = c.execute(
+            "INSERT INTO revoke_events(name, requested_at) VALUES (?, ?)",
+            (name, now),
+        ).lastrowid
+        return ev
+
+
+def restore_device(name: str, status: str) -> None:
+    """Undo a revocation whose resolver acknowledgement never arrived."""
+    with _connect() as c:
+        c.execute("UPDATE devices SET status = ?, revoke_error = NULL WHERE name = ?",
+                  (status, name))
+        c.execute(
+            "UPDATE revoke_events SET acked_at = ? WHERE name = ? AND acked_at IS NULL",
+            (time.time(), name),
+        )
+
+
+def set_revoke_ack(name: str, ev: int, ok: bool, err: str | None = None) -> None:
+    with _connect() as c:
+        if ok:
+            c.execute("UPDATE devices SET revoked_at = ?, revoke_error = NULL"
+                      " WHERE name = ? AND status = 'revoked'", (time.time(), name))
+            c.execute("UPDATE revoke_events SET acked_at = ? WHERE id = ?",
+                      (time.time(), ev))
+        else:
+            c.execute("UPDATE devices SET revoke_error = ? WHERE name = ?", (err, name))
+
+
+def pending_revoke_events() -> list[dict]:
+    with _connect() as c:
+        rows = c.execute(
+            "SELECT e.id, e.name, d.fingerprint FROM revoke_events e"
+            " JOIN devices d ON d.name = e.name"
+            " WHERE e.acked_at IS NULL ORDER BY e.id"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def ack_revoke_event(ev: int) -> None:
+    with _connect() as c:
+        c.execute("UPDATE revoke_events SET acked_at = ? WHERE id = ?",
+                  (time.time(), ev))
+
+
+# --------------------------------------------------------------------------
+# meta table (small shared key/value state, e.g. the DoT session token)
+# --------------------------------------------------------------------------
+def meta_get(key: str) -> str | None:
+    with _connect() as c:
+        row = c.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+
+def meta_set(key: str, value: str) -> None:
+    with _connect() as c:
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
